@@ -124,5 +124,30 @@ export async function initDb() {
     CREATE INDEX IF NOT EXISTS idx_listings_owner_id ON listings(owner_id);
     CREATE INDEX IF NOT EXISTS idx_listings_category ON listings(category);
     CREATE INDEX IF NOT EXISTS idx_listings_deleted_at ON listings(deleted_at);
+
+    -- Add swaps table with version column for optimistic concurrency control
+    CREATE TABLE IF NOT EXISTS swaps (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      initiator_id VARCHAR(64) NOT NULL,
+      recipient_id VARCHAR(64) NOT NULL,
+      listing_id_1 UUID NOT NULL REFERENCES listings(id),
+      listing_id_2 UUID NOT NULL REFERENCES listings(id),
+      status VARCHAR(30) NOT NULL DEFAULT 'proposed'
+        CHECK (status IN ('proposed', 'countered', 'agreed', 'collateralized', 'shipped', 'completed', 'rejected')),
+      agreed_at TIMESTAMP WITH TIME ZONE,
+      party_a_collateral_amount NUMERIC(12, 2),
+      party_b_collateral_amount NUMERIC(12, 2),
+      top_up_amount NUMERIC(12, 2),
+      top_up_recipient VARCHAR(64),
+      version INTEGER NOT NULL DEFAULT 1,
+      created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_swaps_initiator_id ON swaps(initiator_id);
+    CREATE INDEX IF NOT EXISTS idx_swaps_recipient_id ON swaps(recipient_id);
+    CREATE INDEX IF NOT EXISTS idx_swaps_listing_id_1 ON swaps(listing_id_1);
+    CREATE INDEX IF NOT EXISTS idx_swaps_listing_id_2 ON swaps(listing_id_2);
+    CREATE INDEX IF NOT EXISTS idx_swaps_status ON swaps(status);
   `);
 }

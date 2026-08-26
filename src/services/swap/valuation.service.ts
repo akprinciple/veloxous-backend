@@ -9,56 +9,63 @@ export interface CollateralCalculation {
 }
 
 export class ValuationService {
-  private readonly MISMATCH_THRESHOLD = 0.5; // 50% difference threshold
+  private readonly VALUE_DISPARITY_THRESHOLD = 0.5; // 50%
+  private readonly FALLBACK_VALUES: Record<string, number> = {
+    "iphone-13": 800,
+    "iphone-14": 900,
+    "macbook-pro-14": 1500,
+    "samsung-s23": 700,
+    "default": 500
+  };
 
-  /**
-   * Calculate required collateral amounts for both parties and any required top-up
-   */
   async calculateCollateral(
     client: PoolClient,
     listingAId: string,
     listingBId: string
   ): Promise<CollateralCalculation> {
-    // Get both listings with their estimated values
-    const listingsResult = await client.query(
+    // This method should be called within a transaction where listings are already locked
+    // to ensure consistent reads
+
+    // 1. Fetch listings with FOR UPDATE to ensure we're reading the latest committed data
+    const listingsQuery = await client.query(
       `SELECT id, owner_id, device_type, estimated_value 
        FROM listings 
-       WHERE id IN ($1, $2)`,
+       WHERE id IN ($1, $2) 
+       FOR UPDATE`, // Lock the rows we're reading
       [listingAId, listingBId]
     );
 
-    if (listingsResult.rows.length !== 2) {
+    if (listingsQuery.rows.length !== 2) {
       throw new Error("One or both listings not found");
     }
 
-    const listingA = listingsResult.rows.find((r: any) => r.id === listingAId);
-    const listingB = listingsResult.rows.find((r: any) => r.id === listingBId);
+    const listingA = listingsQuery.rows.find(r => r.id === listingAId);
+    const listingB = listingsQuery.rows.find(r => r.id === listingBId);
 
     if (!listingA || !listingB) {
-      throw new Error("Failed to retrieve listings");
+      throw new Error("One or both listings not found");
     }
 
-    // If any listing doesn't have an estimated value, fetch historical averages
-    const valueA = listingA.estimated_value || await this.getHistoricalAverage(client, listingA.device_type);
-    const valueB = listingB.estimated_value || await this.getHistoricalAverage(client, listingB.device_type);
+    // 2. Get or estimate values
+    const valueA = await this.getValueForListing(client, listingA);
+    const valueB = await this.getValueForListing(client, listingB);
 
-    // Party A's collateral equals Party B's device value, and vice versa
-    const partyACollateral = valueB;
-    const partyBCollateral = valueA;
+    // 3. Determine collateral amounts
+    const partyACollateral = valueB; // Party A (listing A owner) deposits value of listing B
+    const partyBCollateral = valueA; // Party B (listing B owner) deposits value of listing A
 
-    // Calculate if there's a significant value mismatch
+    // 4. Check for value disparity
     const minValue = Math.min(valueA, valueB);
     const maxValue = Math.max(valueA, valueB);
-    const mismatchRatio = minValue / maxValue;
-    
+    const ratio = minValue / maxValue;
+    const valueMismatch = ratio < this.VALUE_DISPARITY_THRESHOLD;
+
+    // 5. Calculate top-up if needed
     let topUpAmount: number | null = null;
     let topUpRecipient: string | null = null;
-    const valueMismatch = mismatchRatio < this.MISMATCH_THRESHOLD;
-
+    
     if (valueMismatch) {
-      // Calculate required top-up from the user with the cheaper device
       topUpAmount = maxValue - minValue;
-      // The recipient is the owner of the more expensive device
       topUpRecipient = valueA > valueB ? listingA.owner_id : listingB.owner_id;
     }
 
@@ -71,32 +78,38 @@ export class ValuationService {
     };
   }
 
-  /**
-   * Get historical average sale price for a device type from completed listings
-   */
-  private async getHistoricalAverage(client: PoolClient, deviceType: string): Promise<number> {
+  private async getValueForListing(
+    client: PoolClient,
+    listing: { device_type: string; estimated_value: number | null }
+  ): Promise<number> {
+    // If listing has estimated value, use it
+    if (listing.estimated_value !== null) {
+      return listing.estimated_value;
+    }
+
+    // Otherwise, try to get historical average
+    const historicalAverage = await this.getHistoricalAverage(client, listing.device_type);
+    if (historicalAverage !== null) {
+      return historicalAverage;
+    }
+
+    // Fallback to device-specific or default value
+    return this.FALLBACK_VALUES[listing.device_type] || this.FALLBACK_VALUES["default"];
+  }
+
+  private async getHistoricalAverage(
+    client: PoolClient,
+    deviceType: string
+  ): Promise<number | null> {
     const result = await client.query(
-      `SELECT AVG(estimated_value) as avg_value
-       FROM listings
+      `SELECT AVG(estimated_value) as avg_value 
+       FROM listings 
        WHERE device_type = $1 
-       AND deleted_at IS NOT NULL -- Completed/sold listings
-       AND estimated_value IS NOT NULL`,
+         AND estimated_value IS NOT NULL 
+         AND deleted_at IS NULL`,
       [deviceType]
     );
 
-    if (result.rows[0].avg_value) {
-      return parseFloat(result.rows[0].avg_value);
-    }
-
-    // Fallback default value if no historical data
-    const fallbackValues: Record<string, number> = {
-      'iphone-13': 800,
-      'iphone-14': 900,
-      'macbook-pro-14': 1500,
-      'samsung-s23': 700,
-      'default': 500
-    };
-
-    return fallbackValues[deviceType.toLowerCase()] || fallbackValues['default'];
+    return result.rows[0]?.avg_value ? parseFloat(result.rows[0].avg_value) : null;
   }
 }
