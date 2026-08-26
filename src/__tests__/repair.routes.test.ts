@@ -18,6 +18,8 @@ const mockQuery = jest.fn().mockImplementation(async (query: string, params: any
       escrow_transaction_id: null,
       created_at: new Date(),
       updated_at: new Date(),
+      status_changed_at: null,
+      status_changed_by: null
     };
     mockRepairRequests.set(repair.id, repair);
     return { rowCount: 1, rows: [repair] };
@@ -60,6 +62,9 @@ const mockQuery = jest.fn().mockImplementation(async (query: string, params: any
     if (repair) {
       repair.status = "quoted";
       repair.total_quote = params[0];
+      repair.updated_at = new Date();
+      repair.status_changed_at = new Date();
+      repair.status_changed_by = repair.technician_id;
       return { rowCount: 1, rows: [repair] };
     }
     return { rowCount: 0, rows: [] };
@@ -68,9 +73,16 @@ const mockQuery = jest.fn().mockImplementation(async (query: string, params: any
   if (query.includes("UPDATE repair_requests") && query.includes("status = 'accepted'")) {
     const repair = mockRepairRequests.get(params[1]);
     if (repair) {
+      const escrow_tx_id = params[0];
+      if (!/^[a-zA-Z0-9_-]+$/.test(escrow_tx_id) || escrow_tx_id.length > 64) {
+        throw new Error("Invalid escrow transaction ID format or length");
+      }
       repair.status = "accepted";
       repair.escrow_funded = true;
-      repair.escrow_transaction_id = params[0];
+      repair.escrow_transaction_id = escrow_tx_id;
+      repair.updated_at = new Date();
+      repair.status_changed_at = new Date();
+      repair.status_changed_by = repair.user_id;
       return { rowCount: 1, rows: [repair] };
     }
     return { rowCount: 0, rows: [] };
@@ -158,6 +170,9 @@ const mockQuery = jest.fn().mockImplementation(async (query: string, params: any
     const repair = mockRepairRequests.get(params[0]);
     if (repair && repair.status === "accepted") {
       repair.status = "in_progress";
+      repair.updated_at = new Date();
+      repair.status_changed_at = new Date();
+      repair.status_changed_by = repair.technician_id;
       return { rowCount: 1, rows: [repair] };
     }
     return { rowCount: 0, rows: [] };
@@ -167,6 +182,9 @@ const mockQuery = jest.fn().mockImplementation(async (query: string, params: any
     const repair = mockRepairRequests.get(params[0]);
     if (repair) {
       repair.status = "completed";
+      repair.updated_at = new Date();
+      repair.status_changed_at = new Date();
+      repair.status_changed_by = repair.technician_id;
       return { rowCount: 1, rows: [repair] };
     }
     return { rowCount: 0, rows: [] };
@@ -304,6 +322,65 @@ describe("Repair Routes", () => {
 
       expect(response.body.status).toBe("accepted");
       expect(response.body.escrow_funded).toBe(true);
+    });
+
+    it("should accept quote with alphanumeric escrow ID", async () => {
+      mockRepairRequests.set("repair-1", {
+        id: "repair-1",
+        user_id: "user-123",
+        technician_id: "tech-456",
+        status: "quoted",
+      });
+
+      const response = await request(app)
+        .patch("/repair/repair-1/accept-quote")
+        .set("x-user-id", "user-123")
+        .send({
+          escrow_transaction_id: "tx_ABC-123_456",
+        })
+        .expect(200);
+
+      expect(response.body.status).toBe("accepted");
+      expect(response.body.escrow_funded).toBe(true);
+    });
+
+    it("should return 400 for invalid escrow transaction ID format", async () => {
+      mockRepairRequests.set("repair-1", {
+        id: "repair-1",
+        user_id: "user-123",
+        technician_id: "tech-456",
+        status: "quoted",
+      });
+
+      const response = await request(app)
+        .patch("/repair/repair-1/accept-quote")
+        .set("x-user-id", "user-123")
+        .send({
+          escrow_transaction_id: "tx abc!@#",
+        })
+        .expect(400);
+
+      expect(response.body.error).toContain("Invalid escrow transaction ID");
+    });
+
+    it("should return 400 for escrow transaction ID exceeding length limit", async () => {
+      mockRepairRequests.set("repair-1", {
+        id: "repair-1",
+        user_id: "user-123",
+        technician_id: "tech-456",
+        status: "quoted",
+      });
+
+      const longId = "a".repeat(65);
+      const response = await request(app)
+        .patch("/repair/repair-1/accept-quote")
+        .set("x-user-id", "user-123")
+        .send({
+          escrow_transaction_id: longId,
+        })
+        .expect(400);
+
+      expect(response.body.error).toContain("Invalid escrow transaction ID");
     });
 
     it("should return 401 without user ID", async () => {
